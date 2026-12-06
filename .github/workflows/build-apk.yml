@@ -1,0 +1,190 @@
+name: APEX V11.5.2 Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apex-v1152-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract project zip if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d app && -f settings.gradle ]]; then
+            echo "Source already at repository root"
+            exit 0
+          fi
+          ZIP="$(ls -1 APEX*.zip 2>/dev/null | head -n 1 || true)"
+          if [[ -z "${ZIP:-}" ]]; then
+            ZIP="$(ls -1 *.zip 2>/dev/null | head -n 1 || true)"
+          fi
+          test -n "${ZIP:-}"
+          echo "Extracting ${ZIP}"
+          rm -rf _extract
+          mkdir -p _extract
+          unzip -q -o "${ZIP}" -d _extract
+
+          if [[ -d _extract/app && -f _extract/settings.gradle ]]; then
+            SOURCE_ROOT="_extract"
+          else
+            SOURCE_ROOT="$(find _extract -type f -name settings.gradle -print -quit | xargs dirname)"
+          fi
+
+          test -d "${SOURCE_ROOT}/app"
+          shopt -s dotglob
+          cp -a "${SOURCE_ROOT}"/* .
+          shopt -u dotglob
+          rm -rf _extract
+          test -f app/build.gradle
+          echo "Extract OK"
+
+      - name: Harden Gradle config for CI
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  mavenCentral()
+                  google()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories {
+                  mavenCentral()
+                  google()
+              }
+          }
+          rootProject.name = 'APEX'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          buildscript {
+              repositories {
+                  mavenCentral()
+                  google()
+              }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.7.3'
+                  classpath 'com.chaquo.python:gradle:16.1.0'
+              }
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          apply plugin: 'com.android.application'
+          apply plugin: 'com.chaquo.python'
+
+          android {
+              namespace 'com.amirkhan.apex'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.amirkhan.apex'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1152
+                  versionName '11.5.2'
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              buildTypes {
+                  debug { minifyEnabled false }
+                  release { minifyEnabled false }
+              }
+
+              packaging {
+                  resources.excludes += [
+                      'META-INF/DEPENDENCIES',
+                      'META-INF/LICENSE*',
+                      'META-INF/NOTICE*'
+                  ]
+              }
+          }
+
+          chaquopy {
+              defaultConfig {
+                  version = '3.11'
+                  buildPython 'python3.11'
+              }
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses >/dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Syntax checks
+        run: |
+          python -m py_compile app/src/main/python/kucoin_analytics_v9_apex.py
+          python -m py_compile app/src/main/python/apex_launcher.py
+          python - <<'PY'
+          from pathlib import Path
+          import re, subprocess
+          t = Path('app/src/main/python/kucoin_analytics_v9_apex.py').read_text(encoding='utf-8')
+          m = re.search(r'<script>(.*?)</script>', t, re.S)
+          assert m, 'no script block'
+          p = Path('app_ui_check.js')
+          p.write_text(m.group(1), encoding='utf-8')
+          r = subprocess.run(['node', '--check', str(p)], capture_output=True, text=True)
+          print(r.stdout)
+          print(r.stderr)
+          assert r.returncode == 0, 'JS syntax error — buttons would be dead'
+          print('JS syntax OK')
+          PY
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace clean :app:assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: APEX-V11.5.2-UI-FIX-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
